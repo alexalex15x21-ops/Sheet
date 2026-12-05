@@ -1,0 +1,206 @@
+# Builds the CellBook APK on GitHub.
+#
+# The repository can hold either:
+#   - CellBook.zip (the whole project in one zip file) next to this workflow, or
+#   - the project files themselves (settings.gradle.kts at the top of the repository).
+#
+# Signing: add two repository secrets (Settings > Secrets and variables > Actions) so the APK is signed
+# with your own key and installs as an update over CellBook already on your phone:
+#   KEYSTORE_BASE64    the keystore file, base64-encoded (one long line)
+#   KEYSTORE_PASSWORD  its password
+# (optional) KEY_ALIAS, if the key alias is not "cellbook".
+# Without them the APK is signed with a temporary key: it installs on a phone without CellBook, but not
+# over an installed copy (Android would ask to uninstall first, which deletes the files kept inside the app).
+#
+# The finished APK is attached to the run (Actions > the run > Artifacts) and published as the
+# "Latest build" release, so it can be downloaded directly from the Releases page.
+
+name: Build CellBook APK
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      run_tests:
+        description: "Also run the automated tests (takes a few minutes longer)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write # needed to publish the "Latest build" release
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Get the repository
+        uses: actions/checkout@v6
+
+      - name: Find the project (CellBook.zip or the project files)
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f settings.gradle.kts ]; then
+            dir="$GITHUB_WORKSPACE"
+          else
+            zip_file="CellBook.zip"
+            [ -f "$zip_file" ] || zip_file="$(ls -1 *.zip 2>/dev/null | head -n 1 || true)"
+            if [ -z "$zip_file" ] || [ ! -f "$zip_file" ]; then
+              echo "::error::No project found. Upload CellBook.zip (or the project files) to the repository."
+              exit 1
+            fi
+            # unpack inside the workspace, so the Gradle cache below can find the build files
+            rm -rf "$GITHUB_WORKSPACE/_project"
+            mkdir -p "$GITHUB_WORKSPACE/_project"
+            unzip -q "$zip_file" -d "$GITHUB_WORKSPACE/_project"
+            settings="$(find "$GITHUB_WORKSPACE/_project" -name settings.gradle.kts -not -path '*/build/*' | head -n 1)"
+            if [ -z "$settings" ]; then
+              echo "::error::$zip_file does not contain the Android project (settings.gradle.kts not found)."
+              exit 1
+            fi
+            dir="$(dirname "$settings")"
+            echo "Using the project from $zip_file"
+          fi
+          version="$(sed -n 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"\(.*\)".*/\1/p' "$dir/app/build.gradle.kts" | head -n 1)"
+          chmod +x "$dir/gradlew"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "version=${version:-dev}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Install Android SDK packages (platform 36, build tools 36.0.0)
+        shell: bash
+        run: |
+          set -uo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          if [ -n "$sdk" ] && [ -x "$sdkmanager" ]; then
+            yes | "$sdkmanager" --licenses > /dev/null || true
+            "$sdkmanager" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+          else
+            echo "sdkmanager not found; the Android Gradle plugin will download what it needs."
+          fi
+
+      - name: Prepare the signing key
+        id: signing
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          mkdir -p signing
+          alias="${KEY_ALIAS:-cellbook}"
+          if [ -n "${KEYSTORE_BASE64:-}" ] && [ -n "${KEYSTORE_PASSWORD:-}" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | tr -d ' \r\n\t' | base64 --decode > signing/ci-release.jks
+            if ! keytool -list -keystore signing/ci-release.jks -storetype PKCS12 -storepass "$KEYSTORE_PASSWORD" -alias "$alias" > /dev/null 2>&1; then
+              echo "::error::The KEYSTORE_PASSWORD secret does not open the key in KEYSTORE_BASE64 (alias \"$alias\"). Check both secrets."
+              exit 1
+            fi
+            password="$KEYSTORE_PASSWORD"
+            echo "mode=own" >> "$GITHUB_OUTPUT"
+          elif [ -f keystore.properties ]; then
+            echo "Using the keystore.properties included in the project."
+            echo "mode=project" >> "$GITHUB_OUTPUT"
+            exit 0
+          else
+            password="$(openssl rand -hex 16)"
+            echo "::add-mask::$password"
+            keytool -genkeypair -noprompt -keystore signing/ci-release.jks -storetype PKCS12 -alias "$alias" \
+              -keyalg RSA -keysize 3072 -validity 10000 -storepass "$password" -keypass "$password" \
+              -dname "CN=CellBook test build" > /dev/null 2>&1
+            echo "::warning::No signing secrets: this APK is signed with a temporary key. It will not install over CellBook already on your phone. Add KEYSTORE_BASE64 and KEYSTORE_PASSWORD to sign with your own key."
+            echo "mode=temporary" >> "$GITHUB_OUTPUT"
+          fi
+          {
+            echo "storeFile=signing/ci-release.jks"
+            echo "storePassword=$password"
+            echo "keyAlias=$alias"
+            echo "keyPassword=$password"
+          } > keystore.properties
+
+      - name: Run the tests
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_tests }}
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: ./gradlew testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Build the APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: ./gradlew assembleRelease --no-daemon --stacktrace
+
+      - name: Name the APK
+        id: apk
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          src="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$src" ]; then
+            echo "::error::The build did not produce a signed APK ($src)."
+            exit 1
+          fi
+          suffix=""
+          [ "${{ steps.signing.outputs.mode }}" = "temporary" ] && suffix="-temporary-key"
+          name="CellBook-${{ steps.project.outputs.version }}${suffix}.apk"
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$src" "$RUNNER_TEMP/out/$name"
+          echo "path=$RUNNER_TEMP/out/$name" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Attach the APK to this run
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.apk.outputs.path }}
+          archive: false
+          if-no-files-found: error
+
+      - name: Publish the "Latest build" release
+        if: ${{ github.event_name == 'workflow_dispatch' || github.ref_name == github.event.repository.default_branch }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK: ${{ steps.apk.outputs.path }}
+          VERSION: ${{ steps.project.outputs.version }}
+          MODE: ${{ steps.signing.outputs.mode }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "temporary" ]; then
+            notes="Test build signed with a temporary key: it installs only on a phone without CellBook. Add the KEYSTORE_BASE64 and KEYSTORE_PASSWORD secrets to build updates."
+          else
+            notes="Signed with your key: installs as an update over CellBook on your phone."
+          fi
+          notes="$notes"$'\n\n'"Built from commit $GITHUB_SHA (run $GITHUB_RUN_NUMBER)."
+          gh release delete latest-build --cleanup-tag --yes --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 || true
+          gh release create latest-build "$APK" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "CellBook $VERSION (latest build)" --notes "$notes" --latest
+
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### CellBook ${{ steps.project.outputs.version }}"
+            case "${{ steps.signing.outputs.mode }}" in
+              own) echo "Signed with your key (repository secrets): installs as an update over CellBook on your phone." ;;
+              project) echo "Signed with the key included in the project." ;;
+              temporary) echo "Signed with a **temporary key**: installs only on a phone without CellBook. Add the KEYSTORE_BASE64 and KEYSTORE_PASSWORD secrets to build updates." ;;
+            esac
+            if [ -n "${{ steps.apk.outputs.name }}" ]; then
+              echo ""
+              echo "APK: **${{ steps.apk.outputs.name }}** (in this run's Artifacts, and on the Releases page as \"latest build\")."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
